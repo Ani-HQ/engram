@@ -2894,18 +2894,26 @@ fn classify_os_agent_process(comm: &str, args: &str) -> Option<&'static str> {
 }
 
 fn lookup_codex_threads_by_cwd(home: &Path) -> HashMap<String, (String, Option<String>)> {
+    lookup_codex_threads_by_cwd_at(&home.join(".codex/state_5.sqlite"))
+}
+
+fn lookup_codex_threads_by_cwd_at(db_path: &Path) -> HashMap<String, (String, Option<String>)> {
     let mut map = HashMap::new();
-    let db_path = home.join(".codex/state_5.sqlite");
     if !db_path.is_file() {
         return map;
     }
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(conn) = rusqlite::Connection::open_with_flags(&db_path, flags) else {
+    let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
         return map;
     };
     let _ = conn.busy_timeout(std::time::Duration::from_millis(80));
     let Ok(mut stmt) = conn.prepare(
-        "SELECT id, cwd, title FROM threads WHERE archived = 0 AND attached_thread_parent_id IS NULL ORDER BY updated_at DESC LIMIT 40",
+        "SELECT id, cwd, title FROM threads \
+         WHERE archived = 0 \
+           AND attached_thread_parent_id IS NULL \
+           AND source NOT LIKE '{\"subagent\":%' \
+           AND title != 'Guardian review' \
+         ORDER BY updated_at DESC LIMIT 40",
     ) else {
         return map;
     };
@@ -7347,6 +7355,54 @@ fi
         fs::write(&file, "{}\n").unwrap();
         let found = lookup_recent_claude_sid_for_cwd(&tmp, "/Users/dev/myapp", now_ms());
         assert_eq!(found.as_deref(), Some("aabbccdd-1122-3344-5566-77889900aabb"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_thread_lookup_excludes_guardian_and_subagent_threads() {
+        let tmp = std::env::temp_dir().join(format!(
+            "engram-codex-threads-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let db = tmp.join("state_5.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                cwd TEXT NOT NULL,
+                title TEXT NOT NULL,
+                source TEXT NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0,
+                attached_thread_parent_id TEXT,
+                updated_at INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads VALUES ('user-root', '/Users/dev/commerce', 'Map app flow', 'vscode', 0, NULL, 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads VALUES ('guardian-1', '/Users/dev/commerce', 'Guardian review', '{\"subagent\":{\"other\":\"guardian\"}}', 0, NULL, 300)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads VALUES ('subagent-1', '/Users/dev/commerce', 'Helper', '{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"user-root\"}}}', 0, NULL, 250)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let found = lookup_codex_threads_by_cwd_at(&db);
+        let rk = canonical_repo_key(Path::new("/Users/dev/commerce"));
+        let (tid, title) = found.get(&rk).expect("root thread returned");
+        assert_eq!(tid, "user-root");
+        assert_eq!(title.as_deref(), Some("Map app flow"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

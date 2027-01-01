@@ -312,6 +312,8 @@ const QUESTION_TTL_MS: i64 = 8 * 60 * 60 * 1000;
 const LOCAL_POLL_INTERVAL_MS: u64 = 80;
 const CLOUD_POLL_INTERVAL_MS: i64 = 900;
 const COMMAND_PROBE_INTERVAL_MS: i64 = 400;
+const CODEX_GUARDIAN_GRACE_MS: i64 = 6_000;
+const CODEX_GUARDIAN_POST_REVIEW_WAIT_MS: i64 = 800;
 const STEER_TTL_MS: i64 = 30 * 60 * 1000;
 const TICKET_RETENTION_MS: i64 = 8 * 60 * 60 * 1000;
 const CLAUDE_STEER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -2004,6 +2006,7 @@ pub fn consume_pending_steer_for_mcp(
     ))
 }
 
+#[cfg(test)]
 fn command_probe_needle(command_str: Option<&str>) -> Option<String> {
     command_probe_needles(command_str).into_iter().next()
 }
@@ -2099,7 +2102,14 @@ fn init_transcript_probe(raw_path: Option<&str>) -> Option<TranscriptCommandProb
         return None;
     }
     let home = crate::host_catalog::home_dir()?;
+    #[cfg(not(test))]
     let allowed_roots = [home.join(".codex"), home.join(".claude")];
+    #[cfg(test)]
+    let allowed_roots = [
+        home.join(".codex"),
+        home.join(".claude"),
+        std::env::temp_dir(),
+    ];
     if !allowed_roots.iter().any(|root| candidate.starts_with(root)) {
         return None;
     }
@@ -2113,50 +2123,116 @@ fn init_transcript_probe(raw_path: Option<&str>) -> Option<TranscriptCommandProb
     })
 }
 
-fn transcript_shows_command_completed(
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TranscriptProgress {
+    command_completed: bool,
+    guardian_completed: bool,
+}
+
+fn poll_transcript_progress(
     probe: &mut TranscriptCommandProbe,
     needles: &[String],
-) -> bool {
+) -> TranscriptProgress {
     use std::io::{Read, Seek, SeekFrom};
 
-    if needles.is_empty() {
-        return false;
-    }
+    let mut progress = TranscriptProgress::default();
     let Ok(meta) = std::fs::symlink_metadata(&probe.path) else {
-        return false;
+        return progress;
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
+        return progress;
     }
     let len = meta.len();
     if len <= probe.offset {
-        return false;
+        return progress;
     }
     let Ok(mut file) = std::fs::File::open(&probe.path) else {
-        return false;
+        return progress;
     };
     let to_read = (len - probe.offset).min(64 * 1024) as usize;
     if file.seek(SeekFrom::Start(probe.offset)).is_err() {
-        return false;
+        return progress;
     }
     let mut buf = vec![0u8; to_read];
     let Ok(n) = file.read(&mut buf) else {
-        return false;
+        return progress;
     };
     if n == 0 {
-        return false;
+        return progress;
     }
     probe.offset = probe.offset.saturating_add(n as u64);
     let text = String::from_utf8_lossy(&buf[..n]);
     for line in text.lines() {
-        let is_completion = line.contains("\"CommandExecution\"")
-            || line.contains("\"tool_result\"")
-            || line.contains("\"function_call_output\"");
-        if is_completion && needles.iter().any(|needle| line.contains(needle.as_str())) {
-            return true;
+        if line.contains("\"raw_response_completed\"") && line.contains("\"codex-auto-review\"") {
+            progress.guardian_completed = true;
+        }
+        if !needles.is_empty() {
+            let is_completion = line.contains("\"CommandExecution\"")
+                || line.contains("\"tool_result\"")
+                || line.contains("\"function_call_output\"");
+            if is_completion && needles.iter().any(|needle| line.contains(needle.as_str())) {
+                progress.command_completed = true;
+            }
         }
     }
-    false
+    progress
+}
+
+fn transcript_shows_command_completed(
+    probe: &mut TranscriptCommandProbe,
+    needles: &[String],
+) -> bool {
+    poll_transcript_progress(probe, needles).command_completed
+}
+
+fn has_recent_codex_guardian_activity() -> bool {
+    let Some(home) = crate::host_catalog::home_dir() else {
+        return false;
+    };
+    let db_path = home.join(".codex/state_5.sqlite");
+    if !db_path.is_file() {
+        return false;
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(&db_path, flags) else {
+        return false;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(50));
+    conn.query_row(
+        "SELECT 1 FROM threads \
+         WHERE source = '{\"subagent\":{\"other\":\"guardian\"}}' \
+           AND updated_at >= strftime('%s', 'now') - 86400 \
+         LIMIT 1",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .is_ok()
+}
+
+fn resolve_codex_guardian_grace_ms(
+    state: &HubState,
+    norm_rt: &str,
+    event: &str,
+    is_interactive_question: bool,
+    #[allow(unused_variables)] payload: &Value,
+) -> i64 {
+    if norm_rt != "codex" || event != "PermissionRequest" || is_interactive_question {
+        return 0;
+    }
+    // Unit-test hook for deterministic verification without reading the host's ~/.codex.
+    #[cfg(test)]
+    if let Some(ms) = payload.get("_test_guardian_grace_ms").and_then(Value::as_i64) {
+        return ms.clamp(0, CODEX_GUARDIAN_GRACE_MS);
+    }
+    if state.http_port.is_none() {
+        return 0;
+    }
+    if has_recent_codex_guardian_activity() {
+        CODEX_GUARDIAN_GRACE_MS
+    } else {
+        0
+    }
 }
 
 fn spawn_native_ack_batch(
@@ -4510,6 +4586,12 @@ pub fn handle_permission_hook_with_probe(
         return (200, json!({ "decision": "passthrough" }));
     }
 
+    // Capture the transcript byte offset at t = 0ms BEFORE any git/ps subprocess runs so
+    // fast auto-approved commands cannot complete and slip past the initial offset.
+    let mut transcript_probe = init_transcript_probe(
+        payload.get("transcript_path").and_then(Value::as_str),
+    );
+
     let tool_name = payload
         .get("tool_name")
         .and_then(Value::as_str)
@@ -4923,18 +5005,78 @@ pub fn handle_permission_hook_with_probe(
         return (200, json!({ "decision": "passthrough" }));
     }
 
-    // Snapshot matching running PIDs and transcript offset at t = 0ms BEFORE any network I/O
+    // Snapshot matching running PIDs at t = 0ms BEFORE any network I/O
     // so auto-approved commands (e.g. Codex Guardian / `codex-auto-review`) are detected cleanly.
     let cmd_needles = command_probe_needles(command_str.as_deref());
     let initial_cmd_pids = snapshot_matching_pids(&cmd_needles);
-    let mut transcript_probe = init_transcript_probe(
-        payload.get("transcript_path").and_then(Value::as_str),
-    );
+    let is_interactive_question = ticket_kind == "question";
 
+    // Codex CLI runs its built-in Guardian auto-reviewer (`codex-auto-review`, p50 ~2.4s,
+    // p95 ~4.4s) in parallel with `PermissionRequest` hooks. Hold silently during the short
+    // Guardian settle window so auto-approved commands never flash a phantom HUD/iPhone popup;
+    // exit early as soon as Guardian finishes without starting the command!
+    let guardian_grace_ms = resolve_codex_guardian_grace_ms(
+        state,
+        &norm_rt,
+        event,
+        is_interactive_question,
+        &payload,
+    );
+    if guardian_grace_ms > 0 {
+        let grace_deadline = now_ms() + guardian_grace_ms;
+        let mut guardian_done_at: Option<i64> = None;
+        let mut last_grace_probe_ms = 0i64;
+        while now_ms() < grace_deadline {
+            if state.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                return (200, json!({ "decision": "passthrough" }));
+            }
+            if peer_disconnected.as_mut().map(|probe| probe()).unwrap_or(false) {
+                return (200, json!({ "decision": "passthrough" }));
+            }
+            let cur = now_ms();
+            if cur.saturating_sub(last_grace_probe_ms) >= 200 {
+                last_grace_probe_ms = cur;
+                let started_now = !cmd_needles.is_empty()
+                    && snapshot_matching_pids(&cmd_needles)
+                        .iter()
+                        .any(|pid| !initial_cmd_pids.contains(pid));
+                let progress = transcript_probe
+                    .as_mut()
+                    .map(|probe| poll_transcript_progress(probe, &cmd_needles))
+                    .unwrap_or_default();
+                if started_now || progress.command_completed {
+                    return (200, json!({ "decision": "passthrough" }));
+                }
+                if progress.guardian_completed && guardian_done_at.is_none() {
+                    guardian_done_at = Some(cur);
+                }
+                if let Some(done_at) = guardian_done_at
+                    && cur.saturating_sub(done_at) >= CODEX_GUARDIAN_POST_REVIEW_WAIT_MS
+                {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(LOCAL_POLL_INTERVAL_MS));
+        }
+        // Re-check focus right after grace window in case the user switched into Warp meanwhile.
+        let focused_after_grace = crate::desktop_bridge::with_desktop_bridge(|db| {
+            db.is_agent_focused(
+                &norm_rt,
+                project.as_deref(),
+                cwd.as_deref(),
+                terminal_ctx.as_ref(),
+                now_ms(),
+            )
+        });
+        if focused_after_grace {
+            return (200, json!({ "decision": "passthrough" }));
+        }
+    }
+
+    let now = now_ms();
     let local_id = random_hex_id(if ticket_kind == "question" { "lqn" } else { "lpr" });
     let native_request_id = random_hex_id("hook");
     let agent_label = runtime_display_label(&norm_rt).to_string();
-    let is_interactive_question = ticket_kind == "question";
 
     let mut ticket = LocalPermissionTicket {
         local_id: local_id.clone(),
@@ -7015,6 +7157,216 @@ mod tests {
             )
             .unwrap();
         assert!(transcript_shows_command_completed(&mut probe, &needles));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_guardian_grace_drops_silently_on_disconnect_and_alerts_early_on_escalation() {
+        use std::io::Write;
+        use std::sync::atomic::AtomicBool;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "engram-guardian-grace-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let credentials = CredentialStore::new_isolated_for_test(tmp.clone());
+        let store = EncryptedLocalStore::open(&tmp.join("cache.sqlite"), [19u8; 32]).unwrap();
+        let state = Arc::new(HubState {
+            data_dir: tmp.clone(),
+            credentials,
+            store,
+            socket_path: tmp.join("engramd.sock"),
+            http_port: None,
+            local_secret: "secret".into(),
+            shutdown: AtomicBool::new(false),
+            device_flow: Mutex::new(None),
+            last_catalog_refresh_ms: AtomicI64::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            pending_drains: Mutex::new(HashMap::new()),
+            pending_permissions: Mutex::new(HashMap::new()),
+            attention_reconciler: Mutex::new(Default::default()),
+            pending_steers: Mutex::new(Vec::new()),
+            cloud_overview: Mutex::new(Default::default()),
+            pending_remote_offer: Mutex::new(None),
+            connected_remote_routes: Mutex::new(std::collections::HashSet::new()),
+        });
+
+        // Case 1: Peer disconnects (Guardian auto-approved) during grace window ->
+        // returns passthrough and NEVER creates a pending alert!
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let disc_bg = Arc::clone(&disconnected);
+        let state_1 = Arc::clone(&state);
+        let cwd_1 = tmp.to_string_lossy().to_string();
+        let h1 = thread::spawn(move || {
+            let body = serde_json::to_vec(&json!({
+                "runtime": "codex",
+                "event": "PermissionRequest",
+                "permission_mode": "default",
+                "session_id": "codex-guardian-auto",
+                "tool_name": "Bash",
+                "command": "node /private/tmp/guardian-auto-check.cjs",
+                "cwd": cwd_1,
+                "_test_guardian_grace_ms": 2_500,
+            }))
+            .unwrap();
+            let mut probe = || disc_bg.load(std::sync::atomic::Ordering::Relaxed);
+            handle_permission_hook_with_probe(&state_1, &body, "Test Mac", Some(&mut probe))
+        });
+
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            state.pending_permissions.lock().unwrap().is_empty(),
+            "must NOT flash a pending alert while Guardian grace window is active"
+        );
+        disconnected.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (code1, resp1) = h1.join().unwrap();
+        assert_eq!(code1, 200);
+        assert_eq!(resp1["decision"], "passthrough");
+        assert!(state.pending_permissions.lock().unwrap().is_empty());
+
+        // Case 2: Guardian does NOT resolve within grace window -> surfaces real alert,
+        // and user approval resolves it cleanly.
+        let state_2 = Arc::clone(&state);
+        let cwd_2 = tmp.to_string_lossy().to_string();
+        let h2 = thread::spawn(move || {
+            let body = serde_json::to_vec(&json!({
+                "runtime": "codex",
+                "event": "PermissionRequest",
+                "permission_mode": "default",
+                "session_id": "codex-guardian-escalate",
+                "tool_name": "Bash",
+                "command": "rm -rf /tmp/guardian-escalate-target",
+                "cwd": cwd_2,
+                "_test_guardian_grace_ms": 350,
+            }))
+            .unwrap();
+            handle_permission_hook(&state_2, &body, "Test Mac")
+        });
+
+        let mut lid = None;
+        for _ in 0..40 {
+            if let Some(t) = state
+                .pending_permissions
+                .lock()
+                .unwrap()
+                .values()
+                .find(|t| t.status == "pending" && t.session_id == "codex-guardian-escalate")
+            {
+                lid = Some(t.local_id.clone());
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        let lid = lid.expect("real alert surfaced after grace window expired");
+        let (rc, _) = resolve_local_or_cloud_permission(&state, &lid, "approve", None, None, false, None, None);
+        assert_eq!(rc, 200);
+        let (code2, resp2) = h2.join().unwrap();
+        assert_eq!(code2, 200);
+        assert_eq!(resp2["decision"], "approve");
+
+        // Case 3: CommandExecution appearing in transcript during grace window drops silently
+        // with zero pending alert.
+        let log_done = tmp.join("codex-parent-done.jsonl");
+        fs::write(&log_done, "").unwrap();
+        let state_3 = Arc::clone(&state);
+        let cwd_3 = tmp.to_string_lossy().to_string();
+        let log_done_str = log_done.to_string_lossy().to_string();
+        let h3 = thread::spawn(move || {
+            let body = serde_json::to_vec(&json!({
+                "runtime": "codex",
+                "event": "PermissionRequest",
+                "permission_mode": "default",
+                "session_id": "codex-guardian-ran",
+                "tool_name": "Bash",
+                "command": "node /private/tmp/guardian-completed-script.cjs",
+                "transcript_path": log_done_str,
+                "cwd": cwd_3,
+                "_test_guardian_grace_ms": 4_000,
+            }))
+            .unwrap();
+            handle_permission_hook(&state_3, &body, "Test Mac")
+        });
+        thread::sleep(Duration::from_millis(250));
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&log_done)
+            .unwrap()
+            .write_all(b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"command\":[\"/bin/zsh\",\"-lc\",\"node /private/tmp/guardian-completed-script.cjs\"]}}}\n")
+            .unwrap();
+        let (code3, resp3) = h3.join().unwrap();
+        assert_eq!(code3, 200);
+        assert_eq!(resp3["decision"], "passthrough");
+        assert!(
+            state
+                .pending_permissions
+                .lock()
+                .unwrap()
+                .values()
+                .all(|t| t.session_id != "codex-guardian-ran"),
+            "auto-completed command must never create a pending alert"
+        );
+
+        // Case 4: `codex-auto-review` finishing without running the command exits the grace
+        // window early (~800ms instead of full 5s) so real escalations alert promptly.
+        let log_esc = tmp.join("codex-parent-escalate.jsonl");
+        fs::write(&log_esc, "").unwrap();
+        let state_4 = Arc::clone(&state);
+        let cwd_4 = tmp.to_string_lossy().to_string();
+        let log_esc_str = log_esc.to_string_lossy().to_string();
+        let started_case4 = std::time::Instant::now();
+        let h4 = thread::spawn(move || {
+            let body = serde_json::to_vec(&json!({
+                "runtime": "codex",
+                "event": "PermissionRequest",
+                "permission_mode": "default",
+                "session_id": "codex-guardian-early-alert",
+                "tool_name": "Bash",
+                "command": "rm -rf /tmp/guardian-early-alert-target",
+                "transcript_path": log_esc_str,
+                "cwd": cwd_4,
+                "_test_guardian_grace_ms": 5_000,
+            }))
+            .unwrap();
+            handle_permission_hook(&state_4, &body, "Test Mac")
+        });
+        thread::sleep(Duration::from_millis(250));
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&log_esc)
+            .unwrap()
+            .write_all(b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"raw_response_completed\",\"guardian\":{\"model\":\"codex-auto-review\"}}}\n")
+            .unwrap();
+        let mut lid4 = None;
+        for _ in 0..60 {
+            if let Some(t) = state
+                .pending_permissions
+                .lock()
+                .unwrap()
+                .values()
+                .find(|t| t.status == "pending" && t.session_id == "codex-guardian-early-alert")
+            {
+                lid4 = Some(t.local_id.clone());
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let elapsed_case4 = started_case4.elapsed();
+        let lid4 = lid4.expect("early alert surfaced after codex-auto-review finished");
+        assert!(
+            elapsed_case4 < Duration::from_millis(3_000),
+            "expected early exit after codex-auto-review, took {elapsed_case4:?}"
+        );
+        let (rc4, _) = resolve_local_or_cloud_permission(&state, &lid4, "deny", None, None, false, None, None);
+        assert_eq!(rc4, 200);
+        let (code4, resp4) = h4.join().unwrap();
+        assert_eq!(code4, 200);
+        assert_eq!(resp4["decision"], "deny");
+
+        // Security boundary: transcript probe rejects paths outside ~/.codex / ~/.claude.
+        assert!(init_transcript_probe(Some("/etc/passwd")).is_none());
 
         let _ = fs::remove_dir_all(&tmp);
     }
